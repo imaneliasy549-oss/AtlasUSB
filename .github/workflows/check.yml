@@ -8,10 +8,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 -m unittest discover -s tests -v
-      - run: sh package.sh && dpkg-deb --info atlasusb_0.0.1_all.deb
+      - run: |
+          sh package.sh
+          dpkg-deb -x atlasusb_0.0.2_all.deb dist
+          test "$(dist/usr/bin/atlasusb --version)" = 0.0.2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AtlasUSB-Linux
+          path: atlasusb_0.0.2_all.deb
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - shell: powershell
-        run: .\AtlasUSB.ps1 -SelfTest
+        run: |
+          .\AtlasUSB.ps1 -SelfTest
+          .\windows\build.ps1
+          Copy-Item dist\AtlasUSB.exe 'dist\Atlas USB test.exe'
+          & '.\dist\Atlas USB test.exe' --self-test
+          if ($LASTEXITCODE) { throw 'Path with spaces failed' }
+          Get-FileHash dist\AtlasUSB.exe | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AtlasUSB-Windows-x64
+          path: dist/AtlasUSB.exe
