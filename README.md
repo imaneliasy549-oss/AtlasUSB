@@ -8,11 +8,15 @@ Turn a local Windows 10 or Windows 11 x64 ISO into a USB installer. Pick a drive
 
 ## Start here
 
-Download the source with **Code → Download ZIP** and extract it first.
+Download the build for your operating system. **Code → Download ZIP** provides source files only.
 
 ### Windows 10 / 11 (experimental)
 
-Double-click **AtlasUSB.exe** and accept the administrator prompt. Uses Windows PowerShell 5.1 and DISM. If Windows blocks the downloaded script, review its contents and check the file's Properties for an Unblock option only if you trust it. Keep space for a temporary copy of large WIM files.
+Extract the Windows x64 build and double-click **AtlasUSB.exe**. Approve the administrator prompt. The executable bundles the interface and uses Windows PowerShell 5.1, .NET Framework and DISM. Keep enough temporary space for large WIM files. The binary is unsigned.
+
+Use **System diagnostics** to check requirements and USB eligibility. Press **R** to rescan devices. Check `%LOCALAPPDATA%\AtlasUSB` for startup and operation errors. Redact paths and identifiers before sharing logs.
+
+To build from source on Windows, run `.\windows\build.ps1` in Windows PowerShell. Run `.\dist\AtlasUSB.exe --self-test` to test without erasing a drive.
 
 ### Linux (Debian / Ubuntu)
 
@@ -54,6 +58,6 @@ Windows requires a USB serial and unique ID. Both paths require at least 8 GB an
 
 ## Testing and feedback
 
-Linux tests run with `python3 -m unittest discover -s tests -v`. Build the Debian package with `sh package.sh`. Windows filter tests use `.\AtlasUSB.ps1 -SelfTest`. CI checks use simulated disks. Windows execution and physical USB boot are pending validation.
+Linux tests run with `python3 -m unittest discover -s tests -v`. Build the Debian package with `sh package.sh`. Windows filter tests use `.\AtlasUSB.ps1 -SelfTest`. CI checks use simulated disks and temporary files. Physical writes, elevation prompts and boot on target hardware still need manual testing.
 
 When reporting a problem, include host OS, ISO edition, USB capacity, failure stage and exact error. Redact serial numbers and personal file paths. Never attach a Windows ISO.

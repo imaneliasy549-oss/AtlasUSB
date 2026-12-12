@@ -125,6 +125,61 @@ function Assert-Destination($Root,$Disk) {
     }
 }
 
+function Assert-Copy($Source,$Target) {
+    $expected = (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash
+    $actual = (Get-FileHash -LiteralPath $Target -Algorithm SHA256).Hash
+    if (!$expected -or $expected -ne $actual) { throw "Verification failed: $Target" }
+}
+
+function Copy-Payload($files,$dest,$Disk) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $lastCheck = -5000
+    $copied = 0L
+    $total = ($files.Values | Measure-Object Length -Sum).Sum
+    $i = 0
+    foreach ($rel in $files.Keys) {
+        if ($timer.ElapsedMilliseconds - $lastCheck -ge 3000) {
+            Assert-Destination $dest $Disk
+            $lastCheck = $timer.ElapsedMilliseconds
+        }
+        $speed = $copied / 1MB / [Math]::Max(0.1,$timer.Elapsed.TotalSeconds)
+        $status = '{0}/{1} | {2:N1} MiB/s | {3}' -f ($i+1),$files.Count,$speed,$rel
+        Write-Progress -Activity 'Copy and verify SHA-256' -Status $status -PercentComplete (100*$copied/$total)
+        $target = Join-Path $dest $rel
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+        $source = $files[$rel].FullName
+        if ($files[$rel].Length -lt 64MB) {
+            [IO.File]::Copy($source,$target,$false)
+        } else {
+            $inputFile = [IO.File]::OpenRead($source)
+            try {
+                $outputFile = [IO.File]::Open($target,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
+                try {
+                    $buffer = New-Object byte[] (4MB)
+                    $offset = 0L
+                    while (($count = $inputFile.Read($buffer,0,$buffer.Length)) -gt 0) {
+                        $outputFile.Write($buffer,0,$count)
+                        $offset += $count
+                        if ($timer.ElapsedMilliseconds - $lastCheck -ge 3000) {
+                            Assert-Destination $dest $Disk
+                            $lastCheck = $timer.ElapsedMilliseconds
+                        }
+                        $rate = ($copied+$offset) / 1MB / [Math]::Max(0.1,$timer.Elapsed.TotalSeconds)
+                        Write-Progress -Activity 'Copying Windows files' -Status ('{0:N1} MiB/s | {1}' -f $rate,$rel) -PercentComplete (100*($copied+$offset)/$total)
+                    }
+                    $outputFile.Flush($true)
+                } finally { $outputFile.Dispose() }
+            } finally { $inputFile.Dispose() }
+            Write-Progress -Activity 'Verifying SHA-256' -Status $rel -PercentComplete (100*($copied+$offset)/$total)
+        }
+        Assert-Copy $source $target
+        $copied += $files[$rel].Length
+        $i++
+    }
+    Assert-Destination $dest $Disk
+    Write-Progress -Activity 'Copy and verify SHA-256' -Completed
+}
+
 function Invoke-Builder($Disk,$Iso,[bool]$Preview) {
     foreach ($path in @($Iso,$programPath,$env:TEMP)) { Assert-SeparateDrive $path $Disk }
     if ([IO.Path]::GetExtension($Iso) -ne '.iso') { throw 'Choose an ISO file.' }
@@ -159,6 +214,7 @@ function Invoke-Builder($Disk,$Iso,[bool]$Preview) {
         if ($install.Count -ne 1) { throw 'Expected a single Windows install image.' }
         $bytes = [Math]::Min([long]30GB, [long]($Disk.Size-64MB))
         $required = ($files.Values | Measure-Object Length -Sum).Sum + 512MB
+        if ($required -le 512MB) { throw 'Empty source.' }
         if ($required -gt $bytes) { throw 'Insufficient FAT32 capacity.' }
         $split = $files[$install[0]].Length -ge 4GB
         if ($split) {
@@ -172,6 +228,7 @@ function Invoke-Builder($Disk,$Iso,[bool]$Preview) {
         if ($Preview) { $summary | Out-Host; Write-Host 'Preview only. USB unchanged.'; return }
         if ((Show-Menu 'ALL DATA ON THIS DISK WILL BE LOST' @('Cancel','ERASE entire disk and create USB') $summary) -ne 1) { return }
         if ($split) {
+            Write-Host 'Splitting install.wim in the temporary folder before erase...'
             $stage = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
             $wim = $files[$install[0]].FullName
             $out = Join-Path $stage.FullName 'install.swm'
@@ -188,31 +245,8 @@ function Invoke-Builder($Disk,$Iso,[bool]$Preview) {
         foreach ($path in @($Iso,$programPath,$env:TEMP)) { Assert-SeparateDrive $path $Disk }
         Write-Host 'Preparing GPT and FAT32...'
         $dest = New-UsbVolume $Disk $bytes
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        $lastCheck = -5000
-        $copied = 0L
-        $total = ($files.Values | Measure-Object Length -Sum).Sum
-        $i = 0
-        foreach ($rel in $files.Keys) {
-            if ($timer.ElapsedMilliseconds - $lastCheck -ge 3000) {
-                Assert-Destination $dest $Disk
-                $lastCheck = $timer.ElapsedMilliseconds
-            }
-            $speed = $copied / 1MB / [Math]::Max(0.1,$timer.Elapsed.TotalSeconds)
-            $status = '{0}/{1} | {2:N1} MiB/s | {3}' -f ($i+1),$files.Count,$speed,$rel
-            Write-Progress -Activity 'Copy and verify SHA-256' -Status $status -PercentComplete (100*$copied/$total)
-            $target = Join-Path $dest $rel
-            $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
-            $source = $files[$rel].FullName
-            [IO.File]::Copy($source,$target,$false)
-            if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $target).Hash) {
-                throw "Verification failed: $rel"
-            }
-            $copied += $files[$rel].Length
-            $i++
-        }
-        Assert-Destination $dest $Disk
-        Write-Progress -Activity 'Copy and verify SHA-256' -Completed
+        Copy-Payload $files $dest $Disk
+        $i = $files.Count
         Write-Host "SUCCESS: $i files verified. Safely eject and test UEFI boot." -ForegroundColor Green
     } finally {
         try { if ($mountedHere) { Dismount-DiskImage -ImagePath $Iso | Out-Null } }
@@ -265,6 +299,28 @@ if ($SelfTest) {
     $dialog = New-Object System.Windows.Forms.OpenFileDialog
     $dialog.Dispose()
     if (!$programPath -or !(Test-Path -LiteralPath $programPath)) { throw 'Cannot locate program' }
+    function Test-CopyLoop {
+        function Assert-Destination($Root,$Disk) {
+            if ($Root -ne $testDir) { throw 'Unexpected test path' }
+        }
+        $testDir = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+        $null = [IO.Directory]::CreateDirectory($testDir)
+        try {
+            $small = Join-Path $testDir 'small file.bin'
+            $large = Join-Path $testDir 'large.bin'
+            [IO.File]::WriteAllText($small,'atlas')
+            $stream = [IO.File]::Create($large)
+            try { $stream.SetLength(64MB+71) } finally { $stream.Dispose() }
+            $items = @{'nested\one.bin'=(Get-Item -LiteralPath $small); 'two.bin'=(Get-Item -LiteralPath $large)}
+            Copy-Payload $items $testDir $fake
+            $damaged = Join-Path $testDir 'nested\one.bin'
+            [IO.File]::WriteAllText($damaged,'other')
+            try { Assert-Copy $small $damaged; throw 'Corruption accepted' }
+            catch { if ($_.Exception.Message -notlike 'Verification failed*') { throw } }
+        } finally { Remove-Item -LiteralPath $testDir -Force -Recurse }
+    }
+    Test-CopyLoop
+    Write-Host 'PASS copy, streamed copy, SHA-256 and tamper detection'
     Write-Host "PASS AtlasUSB $version startup, file dialog, menus and safety guards"
     return
 }
