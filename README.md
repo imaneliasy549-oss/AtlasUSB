@@ -1,6 +1,6 @@
 # AtlasUSB · Create a bootable Windows USB on Linux or Windows
 
-**0.0.1** · x64 UEFI · GPT / FAT32 · Keyboard navigation · [راهنمای فارسی](README.fa.md)
+**0.0.2** · x64 UEFI · GPT / FAT32 · Keyboard navigation · [راهنمای فارسی](README.fa.md)
 
 Turn a local Windows 10 or Windows 11 x64 ISO into a USB installer. Pick a drive, choose the ISO and preview the layout. AtlasUSB can split an oversized install.wim and check copied files with SHA-256.
 
@@ -12,14 +12,14 @@ Download the source with **Code → Download ZIP** and extract it first.
 
 ### Windows 10 / 11 (experimental)
 
-Double-click **AtlasUSB.cmd** and accept the administrator prompt. Uses Windows PowerShell 5.1 and DISM. If Windows blocks the downloaded script, review its contents and check the file's Properties for an Unblock option only if you trust it. Keep space for a temporary copy of large WIM files.
+Double-click **AtlasUSB.exe** and accept the administrator prompt. Uses Windows PowerShell 5.1 and DISM. If Windows blocks the downloaded script, review its contents and check the file's Properties for an Unblock option only if you trust it. Keep space for a temporary copy of large WIM files.
 
 ### Linux (Debian / Ubuntu)
 
 With the packaged installer, open a terminal in its folder and run:
 
 ```sh
-sudo apt install ./atlasusb_0.0.1_all.deb
+sudo apt install ./atlasusb_0.0.2_all.deb
 sudo atlasusb
 ```
 

@@ -239,9 +239,9 @@ if ($SelfTest) {
     foreach ($field in 'IsBoot','IsSystem','IsReadOnly','IsOffline') {
         $bad = $fake.Clone()
         $bad[$field] = $true
-        if (Test-Eligible $bad) { throw "Unsafe filter: $field" }
+        if (Test-Eligible ([pscustomobject]$bad)) { throw "Unsafe filter: $field" }
         $bad.Remove($field)
-        if (Test-Eligible $bad) { throw "Missing field: $field" }
+        if (Test-Eligible ([pscustomobject]$bad)) { throw "Missing field: $field" }
     }
     function Get-Disk { param($Number) return $fake }
     function Get-Partition { param($DriveLetter) return @{ DiskNumber=99 } }

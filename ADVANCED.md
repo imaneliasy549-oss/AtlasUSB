@@ -1,4 +1,4 @@
-# AtlasUSB 0.0.1 — Windows USB builder for Linux
+# AtlasUSB 0.0.2 — Windows USB builder for Linux
 
 AtlasUSB is an independent Python 3 CLI for creating and checking Windows x64 UEFI installation media on Linux. It uses GPT, FAT32, `wimlib-imagex`, explicit filesystem mounting, a SHA-256 manifest, and guarded block-device operations. It has no telemetry, no network downloader, and no automatic Windows installation.
 
@@ -6,7 +6,7 @@ AtlasUSB is an independent Python 3 CLI for creating and checking Windows x64 UE
 
 Using an EFI System Partition (ESP) for the entire installer can hide the source volume from Windows Setup.
 
-Version 0.0.1 now defaults to a **single GPT + FAT32 + Microsoft Basic Data** partition. The FAT32 volume remains the removable-media boot filesystem and contains `\EFI\BOOT\BOOTX64.EFI`. Microsoft’s Windows USB guide calls for FAT32 and copying the installation media; UEFI implementations may also boot conforming FAT partitions that do not use the ESP GUID. Firmware compatibility still varies, so real boot must be tested on the target PC.
+Version 0.0.2 now defaults to a **single GPT + FAT32 + Microsoft Basic Data** partition. The FAT32 volume remains the removable-media boot filesystem and contains `\EFI\BOOT\BOOTX64.EFI`. Microsoft’s Windows USB guide calls for FAT32 and copying the installation media; UEFI implementations may also boot conforming FAT partitions that do not use the ESP GUID. Firmware compatibility still varies, so real boot must be tested on the target PC.
 
 `--partition-type esp` remains available for advanced testing, but is not recommended for a Windows Setup payload volume because Windows may not expose it as a normal data volume.
 
@@ -25,7 +25,7 @@ sudo atlasusb verify --device /dev/sdb
 ## Install
 
 ```sh
-sudo apt install ./atlasusb_0.0.1_all.deb
+sudo apt install ./atlasusb_0.0.2_all.deb
 atlasusb --version
 atlasusb doctor
 atlasusb list
@@ -86,7 +86,7 @@ All customizations are opt-in:
 
 `--drivers /path/to/extracted-driver-folder` copies the supplied driver package tree to the root `$WinPEDriver$` folder on the USB. The folder must contain at least one `.inf`; all files are hashed into the manifest. Use extracted, trusted, architecture-appropriate, preferably signed OEM driver packages only.
 
-Important limitation: Microsoft documents `$WinPEDriver$` as a Setup.exe driver-discovery mechanism. It is not a guaranteed solution for a boot-critical storage driver that WinPE needs **before Setup.exe starts**. Such a driver may need to be injected into the appropriate `boot.wim` index or loaded with `drvload`; AtlasUSB 0.0.1 does not modify `boot.wim`.
+Important limitation: Microsoft documents `$WinPEDriver$` as a Setup.exe driver-discovery mechanism. It is not a guaranteed solution for a boot-critical storage driver that WinPE needs **before Setup.exe starts**. Such a driver may need to be injected into the appropriate `boot.wim` index or loaded with `drvload`; AtlasUSB 0.0.2 does not modify `boot.wim`.
 
 ## Verification and trust
 
@@ -100,7 +100,7 @@ Run unit tests with:
 python3 -m unittest discover -s tests -v
 ```
 
-The 0.0.1 suite exercises CLI parsing, GPT type selection logic, metadata-repair guardrails, driver collection, XML generation, app allowlists, and file/hash verification. These are unit tests; they do not prove physical USB partitioning, target firmware boot, Windows Setup source discovery, Windows PowerShell execution, or actual installation on a PC. The package must still be field-tested on the target hardware.
+The 0.0.2 suite exercises CLI parsing, GPT type selection logic, metadata-repair guardrails, driver collection, XML generation, app allowlists, and file/hash verification. These are unit tests; they do not prove physical USB partitioning, target firmware boot, Windows Setup source discovery, Windows PowerShell execution, or actual installation on a PC. The package must still be field-tested on the target hardware.
 
 ## References
 

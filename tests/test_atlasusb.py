@@ -208,4 +208,27 @@ class AtlasTests(unittest.TestCase):
             args=media.call_args.args[0]
             self.assertEqual((args.command,args.iso,args.snapshot),('plan','/tmp/Windows 11.iso',('snapshot',)))
 
+    def test_usb_status(self):
+        disk = dict(size=16*10**9)
+        self.assertEqual(a.usb_status(disk), 'USB')
+        self.assertEqual(a.usb_status(dict(disk,ro=True)), 'read only')
+        self.assertEqual(a.usb_status(dict(size=1024)), 'too small')
+        self.assertEqual(a.usb_status(dict(disk,children=[dict(mountpoints=['/mnt'])])), 'mounted')
+
+    def test_source_change(self):
+        iso=self.src/'sample.iso'
+        iso.write_bytes(b'old')
+        before=a.file_identity(iso)
+        iso.write_bytes(b'new iso')
+        self.assertNotEqual(before,a.file_identity(iso))
+
+    def test_duplicate_manifest_name(self):
+        with self.assertRaisesRegex(a.Error,'Duplicate manifest'):
+            a.verify_payload(self.dst,{'files':{'Setup.exe':{},'setup.exe':{}}})
+
+    def test_refresh_usb(self):
+        with patch.object(a,'disks',return_value=[]) as scan, patch.object(a,'choose',side_effect=[0,1]):
+            self.assertIsNone(a.pick_usb())
+            self.assertEqual(scan.call_count,2)
+
 if __name__=='__main__': unittest.main()

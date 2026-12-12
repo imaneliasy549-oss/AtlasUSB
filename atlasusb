@@ -72,7 +72,7 @@ def deps():
     require(not missing, 'Missing commands: ' + ', '.join(missing))
 
 def disks():
-    return json.loads(run('lsblk','-J','-b','-p','-o','NAME,TYPE,SIZE,MODEL,SERIAL,TRAN,RO,RM,MAJ:MIN,PTTYPE,PARTTYPE,FSTYPE,MOUNTPOINTS',capture=True))['blockdevices']
+    return json.loads(run('lsblk','-J','-b','-p','-o','NAME,TYPE,SIZE,MODEL,SERIAL,TRAN,RO,RM,MAJ:MIN,PTTYPE,PARTTYPE,FSTYPE,LABEL,MOUNTPOINTS',capture=True))['blockdevices']
 
 def walk(n):
     yield n
@@ -406,6 +406,7 @@ def prepare(d, expected, reuse, partition_type='basic-data', label='ATLASUSB'):
             'GPT partition type verification failed.')
     if not reuse:
         run('wipefs','--all',part)
+        target(path,expected)
         run('mkfs.fat','-F','32','-n',label.upper(),part)
     run('udevadm','trigger','--action=change','/sys/class/block/'+Path(part).name)
     run('udevadm','settle','--timeout=30')
@@ -436,6 +437,8 @@ def collect_driver_files(directory):
 
 def copy_payload(src,dst,files,split,custom,args,driver_files=None):
     result={}; total=sum(files.values())+sum(p.stat().st_size for p in (driver_files or {}).values()); done=0; start=time.monotonic()
+    if split:
+        total -= files[split]
     for rel,size in files.items():
         if rel==split or (custom and rel.lower()=='autounattend.xml'): continue
         p=dst/rel; p.parent.mkdir(parents=True,exist_ok=True)
@@ -474,7 +477,9 @@ def copy_payload(src,dst,files,split,custom,args,driver_files=None):
     return result
 
 def verify_payload(dst, data):
+    require(isinstance(data,dict), 'Invalid manifest.')
     files=data['files']; require(isinstance(files,dict) and files,'Manifest has no files.')
+    require(len({p.casefold() for p in files})==len(files),'Duplicate manifest entry.')
     names={p.lower() for p in files}
     require({'efi/boot/bootx64.efi','sources/boot.wim','setup.exe'}<=names and names.intersection({'sources/install.wim','sources/install.esd','sources/install.swm'}),'Manifest misses boot/install files.')
     actual=scan(dst); actual.pop(MANIFEST,None)
@@ -508,12 +513,18 @@ def read_manifest(folder):
     require(p.is_file() and p.stat().st_size<64*MIB,'No valid AtlasUSB manifest.')
     return json.loads(p.read_text())
 
+def file_identity(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def main_media(args):
     root(); deps()
     with workspace() as temp:
         src=Path(temp)/'iso'; dst=Path(temp)/'usb'; src.mkdir(); dst.mkdir()
         with iso_mount(args.iso,src) as iso:
             files,install,split,answers=analyze(src)
+            source_id = file_identity(iso) if args.command=='write' and iso.is_file() else None
             if args.verify_wim: verify_wim(src,files,install)
             if args.command=='inspect':
                 print_plan(files,install,split,answers)
@@ -566,6 +577,7 @@ def main_media(args):
                                 iso.name, 'ALL DATA ON THIS DRIVE WILL BE LOST.']) == 1, 'Cancelled.')
             else:
                 require(input(f'Type exactly {phrase}: ')==phrase,'Cancelled.')
+            require(source_id is not None and file_identity(iso)==source_id, 'ISO changed during preflight.')
             with lock_disk(d):
                 part=prepare(d,expected,args.reuse,args.partition_type,args.label)
                 with mounted_at(part,dst,'rw,nosuid,nodev,noexec','vfat'):
@@ -685,7 +697,15 @@ def choose(title, items, details=()):
             pass
         while True:
             rows, cols = win.getmaxyx()
-            require(rows >= len(details)+8 and cols >= 44, 'Enlarge the terminal window.')
+            if rows < len(details)+8 or cols < 44:
+                win.erase()
+                try:
+                    win.addnstr(0,0,'Resize terminal or Esc',max(1,cols-1))
+                except curses.error:
+                    pass
+                if win.getch() in (27,ord('q')):
+                    return None
+                continue
             win.erase()
 
             def line(y, value, style=0):
@@ -709,6 +729,12 @@ def choose(title, items, details=()):
                 return None
             if key in (10, 13, curses.KEY_ENTER):
                 return pos
+            if key in (ord('r'),ord('R')) and 'Refresh' in items:
+                return items.index('Refresh')
+            if key==curses.KEY_HOME:
+                pos=0
+            if key==curses.KEY_END:
+                pos=len(items)-1
             if key in (curses.KEY_UP, ord('k')):
                 pos = (pos-1) % len(items)
             if key in (curses.KEY_DOWN, ord('j')):
@@ -716,7 +742,10 @@ def choose(title, items, details=()):
             if key in (curses.KEY_NPAGE, curses.KEY_PPAGE):
                 pos = max(0, min(len(items)-1, pos + (count if key==curses.KEY_NPAGE else -count)))
 
-    return curses.wrapper(draw)
+    try:
+        return curses.wrapper(draw)
+    except curses.error as exc:
+        raise Error('Cannot initialize display. Open a terminal with TERM configured.') from exc
 
 
 def pick_iso():
@@ -748,14 +777,24 @@ def pick_iso():
             return str(path.resolve())
 
 
+def usb_status(d):
+    if d.get('ro'):
+        return 'read only'
+    if d['size'] < 8*10**9:
+        return 'too small'
+    if any(mounted(c) for c in walk(d)):
+        return 'mounted'
+    return 'USB'
+
+
 def pick_usb():
     while True:
         devices = [d for d in disks() if d['type']=='disk' and d.get('tran')=='usb']
         snapshots = [disk_identity(d) for d in devices]
-        labels = [f"{d['name']}  {d['size']/2**30:.1f} GiB  {d.get('model')}  {d.get('serial') or ''}"
+        labels = [f"{d['name']} [{usb_status(d)}]  {d['size']/2**30:.1f} GiB  {d.get('model')}  {d.get('serial') or ''}"
                   for d in devices]
         idx = choose('USB drive', labels+['Refresh', 'Back'],
-                     ['Unmount USB volumes first. Check model and size.' if devices else 'No USB disk found. Plug one in.'])
+                     ['Unmount volumes first. R to refresh.' if devices else 'No USB found. Connect a drive and press R.'])
         if idx is None or idx==len(devices)+1:
             return None
         if idx<len(devices):
@@ -775,6 +814,9 @@ def wizard():
             return 0
         try:
             if choice==6:
+                print('AtlasUSB',VERSION,'| Python',sys.version.split()[0])
+                for tool in TOOLS:
+                    print(f'{tool:18}',shutil.which(tool,path='/usr/sbin:/usr/bin:/sbin:/bin') or 'MISSING')
                 deps()
                 print('Linux dependencies are available.')
             elif choice==5:
