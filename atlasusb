@@ -1,0 +1,855 @@
+#!/usr/bin/python3
+"""AtlasUSB: Linux CLI for Windows x64 UEFI installation media."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+
+VERSION = '0.0.1'
+LIMIT = 2**32 - 1
+MIB = 2**20
+MANIFEST = 'atlasusb-manifest.json'
+TOOLS = ('lsblk','blkid','mount','umount','findmnt','udevadm','parted','partprobe','wipefs','mkfs.fat','fsck.fat','wimlib-imagex')
+ESP = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
+BASIC_DATA = 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7'
+DRIVER_ROOT = '$WinPEDriver$'
+NS = 'urn:schemas-microsoft-com:unattend'
+WCM = 'http://schemas.microsoft.com/WMIConfig/2002/State'
+ET.register_namespace('', NS)
+ET.register_namespace('wcm', WCM)
+
+# Exact package identities only; do not remove system frameworks or services.
+APP_GROUPS = {
+    'xbox': ('Microsoft.GamingApp','Microsoft.XboxApp','Microsoft.XboxGamingOverlay','Microsoft.XboxGameOverlay','Microsoft.XboxIdentityProvider','Microsoft.XboxSpeechToTextOverlay','Microsoft.Xbox.TCUI'),
+    'copilot': ('Microsoft.Copilot','Microsoft.Windows.Copilot'),
+    'cortana': ('Microsoft.549981C3F5F10',),
+    'onedrive': ('Microsoft.OneDriveSync','Microsoft.MicrosoftSkyDrive','Microsoft.OneDrive'),
+    'teams': ('MicrosoftTeams','MSTeams'),
+    'outlook': ('Microsoft.OutlookForWindows',),
+    'clipchamp': ('Clipchamp.Clipchamp',),
+    'news': ('Microsoft.BingNews',),
+    'office-hub': ('Microsoft.MicrosoftOfficeHub',),
+    'skype': ('Microsoft.SkypeApp',),
+    'solitaire': ('Microsoft.MicrosoftSolitaireCollection',),
+    'mail-calendar': ('microsoft.windowscommunicationsapps',),
+    'maps': ('Microsoft.WindowsMaps',),
+    'people': ('Microsoft.People',),
+    'get-help': ('Microsoft.GetHelp',),
+    'tips': ('Microsoft.Getstarted',),
+    'feedback-hub': ('Microsoft.WindowsFeedbackHub',),
+}
+BYPASS_KEYS = {'tpm':'BypassTPMCheck','secure-boot':'BypassSecureBootCheck','ram':'BypassRAMCheck','cpu':'BypassCPUCheck'}
+DEBLOAT_PATH = 'sources/$OEM$/$$/AtlasUSB/Debloat.ps1'
+
+class Error(Exception): pass
+
+def require(ok, msg):
+    if not ok: raise Error(msg)
+
+def run(*args, capture=False):
+    p = subprocess.run([str(x) for x in args], text=True, stdout=subprocess.PIPE if capture else None,
+                       stderr=subprocess.PIPE if capture else None, check=False,
+                       env={**os.environ, 'LC_ALL':'C', 'PATH':'/usr/sbin:/usr/bin:/sbin:/bin'})
+    if p.returncode:
+        raise Error(f'{args[0]} failed ({p.returncode})' + (f': {p.stderr.strip()}' if capture else ''))
+    return p.stdout.strip() if capture else None
+
+def root(): require(os.geteuid() == 0, 'Run this command with sudo atlasusb.')
+
+def deps():
+    missing = [x for x in TOOLS if not shutil.which(x, path='/usr/sbin:/usr/bin:/sbin:/bin')]
+    require(not missing, 'Missing commands: ' + ', '.join(missing))
+
+def disks():
+    return json.loads(run('lsblk','-J','-b','-p','-o','NAME,TYPE,SIZE,MODEL,SERIAL,TRAN,RO,RM,MAJ:MIN,PTTYPE,PARTTYPE,FSTYPE,MOUNTPOINTS',capture=True))['blockdevices']
+
+def walk(n):
+    yield n
+    for c in n.get('children', []): yield from walk(c)
+
+def mounted(n): return any(v for v in (n.get('mountpoints') or []))
+
+def by_id_aliases(device):
+    aliases=[]
+    root=Path('/dev/disk/by-id')
+    if root.is_dir():
+        for p in sorted(root.iterdir()):
+            try:
+                if str(p.resolve())==device: aliases.append(str(p))
+            except OSError: pass
+    return aliases
+
+
+def identity(n):
+    return tuple(n.get(k) for k in ('name','maj:min','size','model','serial','tran'))
+
+def disk_identity(n):
+    sysdev = Path('/sys/dev/block') / n['maj:min']
+    seq = Path('/sys/class/block') / Path(n['name']).name / 'diskseq'
+    return identity(n) + (str(sysdev.resolve()), seq.read_text().strip() if seq.exists() else '')
+
+def check_tree(n):
+    require(n['type']=='disk' and n.get('tran')=='usb', 'Only whole USB disks are accepted; internal disks are blocked.')
+    require(not n['ro'], 'USB is read-only.')
+    require(n['size'] >= 8 * 10**9, 'USB must have at least 8 GB capacity.')
+    mount_ids={line.split()[2] for line in Path('/proc/self/mountinfo').read_text().splitlines()}
+    for c in walk(n):
+        require(c['maj:min'] not in mount_ids, f"Device has active mount: {c['name']}")
+        require(c['type'] in ('disk','part'), 'Active mapped/stacked device found; refusing.')
+        require(not mounted(c), f"Device mounted or swap active: {c['name']}; unmount it first.")
+        holders = Path('/sys/dev/block') / c['maj:min'] / 'holders'
+        require(not holders.exists() or not any(holders.iterdir()), f"Device has holders: {c['name']}")
+
+def target(path, expected=None):
+    path = str(Path(path).resolve())
+    require(re.fullmatch(r'/dev/sd[a-z]+', path), 'Select a whole USB disk such as /dev/sdb (not /dev/sdb1).')
+    require(stat.S_ISBLK(os.stat(path).st_mode), 'Not a block device.')
+    matches = [d for d in disks() if d['name']==path]
+    require(len(matches)==1, 'USB not found in lsblk.')
+    n=matches[0]; check_tree(n)
+    if expected is not None: require(disk_identity(n)==expected, 'USB identity changed; operation stopped.')
+    return n
+
+@contextlib.contextmanager
+def lock_disk(d):
+    p = '/run/lock/atlasusb-' + d['maj:min'].replace(':','-') + '.lock'
+    fd = os.open(p, os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        yield
+    finally: os.close(fd)
+
+@contextlib.contextmanager
+def workspace():
+    # Never recursively delete a directory that might still contain a mounted disk.
+    folder=Path(tempfile.mkdtemp(prefix='atlasusb-',dir='/tmp'))
+    try: yield folder
+    finally:
+        for p in (() if os.path.ismount(folder) else folder.iterdir()):
+            try:
+                if not os.path.ismount(p): p.rmdir()
+            except OSError: pass
+        try:
+            if not os.path.ismount(folder): folder.rmdir()
+        except OSError:
+            print(f'Cleanup incomplete; check mounts under {folder}',file=sys.stderr)
+
+@contextlib.contextmanager
+def mounted_at(source, folder, options, fs=None):
+    args=['mount','-o',options]
+    if fs: args += ['-t',fs]
+    run(*args, source, folder)
+    try: yield folder
+    finally: run('umount',folder)
+
+def sha(p):
+    h=hashlib.sha256()
+    with open(p,'rb') as f:
+        for b in iter(lambda:f.read(4*MIB),b''): h.update(b)
+    return h.hexdigest()
+
+def check_hash(path, expected):
+    print('Computing ISO SHA-256...',flush=True)
+    result=sha(path)
+    print('ISO SHA-256:',result,flush=True)
+    if expected:
+        require(re.fullmatch('[0-9a-fA-F]{64}',expected), 'Invalid expected SHA-256.')
+        require(result==expected.lower(), 'ISO SHA-256 does not match expected value.')
+    else: print('No trusted expected hash supplied; ISO authenticity is NOT established.')
+    return result
+
+def valid_rel(rel):
+    p=PurePosixPath(rel)
+    require(not p.is_absolute() and p.parts and str(p)==rel and '..' not in p.parts, 'Unsafe relative path: '+rel)
+    for part in p.parts:
+        require(not re.search(r'[<>:"\\|?*\x00-\x1f]',part) and not part.endswith((' ','.')) and len(part.encode('utf-16-le'))<=510,
+                'FAT-incompatible name: '+rel)
+        require(not re.fullmatch(r'(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?',part,re.I), 'Reserved FAT name: '+rel)
+    return p
+
+def scan(src):
+    files={}; seen=set()
+    for p in sorted(src.rglob('*')):
+        rel=p.relative_to(src).as_posix(); valid_rel(rel)
+        require(not p.is_symlink() and (p.is_dir() or p.is_file()), 'Unsupported ISO entry: '+rel)
+        key=rel.casefold(); require(key not in seen, 'Case-insensitive FAT collision: '+rel); seen.add(key)
+        if p.is_file(): files[rel]=p.stat().st_size
+    return files
+
+def analyze(src):
+    files=scan(src); idx={p.lower():p for p in files}
+    for p in ('efi/boot/bootx64.efi','sources/boot.wim','setup.exe'):
+        require(p in idx,'Not a supported Windows x64 UEFI ISO: missing '+p)
+    candidates=[p for p in ('sources/install.wim','sources/install.esd','sources/install.swm') if p in idx]
+    require(len(candidates)==1,'Expected exactly one install.wim, install.esd or install.swm.')
+    install=idx[candidates[0]]
+    big=[p for p,s in files.items() if s>LIMIT]
+    split=install if install.lower().endswith('.wim') and install in big else None
+    require(not [p for p in big if p!=split], 'Unsupported file(s) over FAT32 limit: '+', '.join(p for p in big if p!=split))
+    if split: require(not any(p.lower().startswith('sources/install') and p.lower().endswith('.swm') for p in files),'Conflicting split WIM files.')
+    require(MANIFEST not in idx,'ISO contains reserved AtlasUSB manifest name.')
+    answers=[p for p in files if PurePosixPath(p).name.lower() in ('autounattend.xml','unattend.xml')]
+    return files, install, split, answers
+
+def elem(parent, tag, val=None, attrs=None):
+    el=ET.SubElement(parent,'{'+NS+'}'+tag,attrs or {})
+    if val is not None: el.text=str(val)
+    return el
+
+def component(parent,name):
+    return elem(parent,'component',attrs={'name':name,'processorArchitecture':'amd64','publicKeyToken':'31bf3856ad364e35','language':'neutral','versionScope':'nonSxS'})
+
+def selected_apps(args):
+    chosen=set()
+    for group in getattr(args,'debloat',[]) or []:
+        for name in group.split(','):
+            require(name in APP_GROUPS or name in ('all','balanced'), 'Unknown app group: '+name)
+            if name=='all': chosen.update(APP_GROUPS)
+            elif name=='balanced': chosen.update(set(APP_GROUPS)-{'xbox','onedrive','teams','outlook'})
+            else: chosen.add(name)
+    for name in getattr(args,'keep_app',[]) or []:
+        chosen.discard(name)
+    return tuple(name for name in APP_GROUPS if name in chosen)
+
+def selected_checks(args):
+    chosen=set(BYPASS_KEYS) if args.bypass else set()
+    chosen.update(getattr(args,'bypass_check',[]) or [])
+    return tuple(k for k in BYPASS_KEYS if k in chosen)
+
+def sync_command(seq,i,description,path,tag='RunSynchronousCommand'):
+    cmd=elem(seq,tag,attrs={'{'+WCM+'}action':'add'})
+    elem(cmd,'Order',i); elem(cmd,'Description',description)
+    elem(cmd,'CommandLine' if tag=='SynchronousCommand' else 'Path',path)
+
+PS_COMMAND = r'cmd.exe /d /c powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%WINDIR%\AtlasUSB\Debloat.ps1"'
+
+def answer_xml(bypass, offline, tz, apps=(), checks=None):
+    doc=ET.Element('{'+NS+'}unattend')
+    if checks is None: checks=tuple(BYPASS_KEYS) if bypass else ()
+    if checks:
+        pe=elem(doc,'settings',attrs={'pass':'windowsPE'})
+        seq=elem(component(pe,'Microsoft-Windows-Setup'),'RunSynchronous')
+        for i, check in enumerate(checks,1):
+            key=BYPASS_KEYS[check]
+            sync_command(seq,i,key,rf'reg.exe add "HKLM\SYSTEM\Setup\LabConfig" /v {key} /t REG_DWORD /d 1 /f')
+    if tz or apps or offline:
+        settings=elem(doc,'settings',attrs={'pass':'specialize'})
+        if tz: elem(component(settings,'Microsoft-Windows-Shell-Setup'),'TimeZone',tz)
+        if apps or offline:
+            seq=elem(component(settings,'Microsoft-Windows-Deployment'),'RunSynchronous')
+            order=1
+            if offline:
+                sync_command(seq,order,'Experimental offline OOBE',r'reg.exe add "HKLM\Software\Microsoft\Windows\CurrentVersion\OOBE" /v BypassNRO /t REG_DWORD /d 1 /f')
+                order+=1
+            if apps: sync_command(seq,order,'AtlasUSB optional app cleanup',PS_COMMAND+' -Phase Machine')
+    if offline or apps:
+        settings=elem(doc,'settings',attrs={'pass':'oobeSystem'})
+        shell=component(settings,'Microsoft-Windows-Shell-Setup')
+        if offline:
+            oobe=elem(shell,'OOBE')
+            elem(oobe,'HideOnlineAccountScreens','true')
+            elem(oobe,'HideWirelessSetupInOOBE','true')
+        if apps:
+            seq=elem(shell,'FirstLogonCommands')
+            sync_command(seq,1,'AtlasUSB first-user app cleanup',PS_COMMAND+' -Phase User','SynchronousCommand')
+    ET.indent(doc,space='  ')
+    return ET.tostring(doc,encoding='utf-8',xml_declaration=True)
+
+def options_policy(args, answers):
+    custom=bool(selected_checks(args) or args.offline or args.timezone or selected_apps(args))
+    if answers:
+        print('Existing answer files (may automate Windows setup):',', '.join(answers))
+        if custom:
+            require(args.replace_answer and all(p.lower()=='autounattend.xml' for p in answers),
+                    'Customization conflicts with ISO answer files. Inspect them first; --replace-answer only replaces root autounattend.xml.')
+        else: require(args.allow_existing_answer,'Existing answer file: inspect it first; use --allow-existing-answer to preserve it explicitly.')
+    return custom
+
+def debloat_script(apps):
+    names=sorted({p for group in apps for p in APP_GROUPS[group]},key=str.casefold)
+    packages=', '.join("'"+name+"'" for name in names)
+    return (DEBLOAT_TEMPLATE.replace('__PACKAGES__',packages).replace('__ONEDRIVE__','$true' if 'onedrive' in apps else '$false').replace('\n','\r\n')).encode('utf-8')
+
+DEBLOAT_TEMPLATE = r'''
+# AtlasUSB optional application cleanup. No network downloads or system service changes.
+param([ValidateSet('Machine','User')][string]$Phase = 'Machine')
+$ErrorActionPreference = 'Stop'
+$names = @(__PACKAGES__)
+$removeOneDrive = __ONEDRIVE__
+$log = if ($Phase -eq 'Machine') { Join-Path $env:WINDIR 'AtlasUSB\debloat-machine.log' } else { Join-Path $env:LOCALAPPDATA 'AtlasUSB-debloat-user.log' }
+function Note([string]$Text) {
+    $line = "$(Get-Date -Format o) [$Phase] $Text"
+    Write-Output $line
+    try { Add-Content -LiteralPath $log -Value $line -Encoding UTF8 -ErrorAction Stop } catch { Write-Warning "Cannot write log: $_" }
+}
+$failures = 0
+Note 'Starting selected optional app removal'
+if ($Phase -eq 'Machine') {
+    try {
+        $provisioned = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop)
+        foreach ($name in $names) {
+            $matches = @($provisioned | Where-Object { $_.DisplayName -eq $name })
+            foreach ($pkg in $matches) {
+                try {
+                    Remove-AppxProvisionedPackage -Online -PackageName $pkg.PackageName -ErrorAction Stop | Out-Null
+                    Note "Deprovisioned $($pkg.PackageName)"
+                } catch { $failures++; Note "FAILED deprovision $($pkg.PackageName): $_" }
+            }
+        }
+    } catch { $failures++; Note "FAILED provisioning inventory: $_" }
+}
+foreach ($name in $names) {
+    try {
+        $matches = if ($Phase -eq 'Machine') { @(Get-AppxPackage -AllUsers -Name $name -ErrorAction Stop) } else { @(Get-AppxPackage -Name $name -ErrorAction Stop) }
+        $matches = @($matches | Where-Object { $_.Name -eq $name })
+        if ($matches.Count -eq 0) { Note "Not installed: $name" }
+        foreach ($pkg in $matches) {
+            if ($pkg.IsFramework -or $pkg.NonRemovable) { Note "SKIP protected: $($pkg.PackageFullName)"; continue }
+            try {
+                if ($Phase -eq 'Machine') { Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop }
+                else { Remove-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop }
+                Note "Removed $($pkg.PackageFullName)"
+            } catch { $failures++; Note "FAILED removal $($pkg.PackageFullName): $_" }
+        }
+    } catch { $failures++; Note "FAILED query $name`: $_" }
+}
+if ($removeOneDrive) {
+    # Use only known installed Microsoft setup paths, never delete personal data.
+    # Machine install and per-user install are separate. Uninstall is best effort.
+    $paths = if ($Phase -eq 'Machine') {
+        @((Join-Path $env:ProgramFiles 'Microsoft OneDrive\OneDriveSetup.exe'), (Join-Path ${env:ProgramFiles(x86)} 'Microsoft OneDrive\OneDriveSetup.exe'), (Join-Path $env:WINDIR 'SysWOW64\OneDriveSetup.exe'), (Join-Path $env:WINDIR 'System32\OneDriveSetup.exe'))
+    } else {
+        @((Join-Path $env:LOCALAPPDATA 'Microsoft\OneDrive\OneDriveSetup.exe'), (Join-Path $env:WINDIR 'SysWOW64\OneDriveSetup.exe'), (Join-Path $env:WINDIR 'System32\OneDriveSetup.exe'))
+    }
+    $exe = $paths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if ($exe) {
+        try {
+            $sig = Get-AuthenticodeSignature -LiteralPath $exe
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { throw 'OneDrive setup signature not verified' }
+            $opts = if ($Phase -eq 'Machine') { @('/uninstall','/allusers') } else { @('/uninstall') }
+            $proc = Start-Process -FilePath $exe -ArgumentList $opts -Wait -PassThru -ErrorAction Stop
+            if ($proc.ExitCode -ne 0) { throw "Exit code $($proc.ExitCode)" }
+            Note 'OneDrive uninstall command completed; verify Installed apps after setup.'
+        } catch { $failures++; Note "FAILED OneDrive uninstall: $_; use Settings > Apps if needed." }
+    } else { Note 'OneDriveSetup not found at known paths; verify manually if installed.' }
+}
+Note "Finished; recorded failures: $failures. Protected/absent apps are not forced."
+# Optional app cleanup should not block Windows setup.
+exit 0
+'''
+
+def check_custom_paths(files, apps, src=None):
+    if not apps: return
+    reserved=DEBLOAT_PATH.casefold()
+    for rel in files:
+        low=rel.casefold()
+        require(low!=reserved and not low.startswith(reserved+'/') and not reserved.startswith(low+'/'),
+                'ISO conflicts with AtlasUSB cleanup path: '+rel)
+    if src is not None:
+        for p in src.rglob('*'):
+            require(p.relative_to(src).as_posix().casefold()!=reserved,'ISO contains reserved AtlasUSB cleanup path.')
+    if any(p.casefold().startswith('sources/$oem$/') for p in files):
+        print('WARNING: ISO has existing OEM payload; its scripts may interact with AtlasUSB. Prefer official media.')
+
+def verify_wim(src, files, install):
+    idx={p.lower():p for p in files}
+    print('Checking source boot.wim and install image integrity...',flush=True)
+    run('wimlib-imagex','verify',src/idx['sources/boot.wim'])
+    image=src/install
+    extra=['--ref='+str(image.parent/'*.swm')] if image.suffix.lower()=='.swm' else []
+    run('wimlib-imagex','verify',image,*extra)
+
+def print_plan(files, install, split, answers, d=None, partition_type='basic-data'):
+    print(f'Windows x64 / UEFI: {len(files)} files, {sum(files.values())/2**30:.2f} GiB')
+    print('Install image:',install, f'({files[install]/2**30:.2f} GiB)')
+    print('WIM splitting:', 'YES' if split else 'not required')
+    print('ISO answer files:', ', '.join(answers) or 'none')
+    if d: print(f"Target: {d['name']} | {d['size']/2**30:.2f} GiB | {d.get('model')} | GPT + FAT32 {partition_type}")
+
+def set_partition_type(path, number, kind):
+    require(kind in ('basic-data','esp'), 'Unsupported GPT partition type.')
+    flag = 'msftdata' if kind == 'basic-data' else 'esp'
+    # On GPT, Parted's msftdata flag maps to Microsoft Basic Data; esp maps to ESP.
+    run('parted','-s',path,'set',str(number),flag,'on')
+
+
+def prepare(d, expected, reuse, partition_type='basic-data', label='ATLASUSB'):
+    path=d['name']; part=path+'1'
+    target(path,expected)
+    require(partition_type in ('basic-data','esp'), 'Unsupported partition type.')
+    require(re.fullmatch(r'[A-Za-z0-9 _-]{1,11}',label) is not None, 'FAT volume label must be 1-11 simple ASCII characters.')
+    if not reuse:
+        run('parted','-s',path,'mklabel','gpt')
+        target(path,expected)
+        run('parted','-s','-a','optimal',path,'mkpart','ATLASUSB','fat32','1MiB','100%')
+    else:
+        require(d.get('pttype')=='gpt' and len(d.get('children',[]))==1 and d['children'][0]['name']==part,'Reuse requires existing single GPT partition.')
+        require(run('blkid','-p','-s','VERSION','-o','value',part,capture=True)=='FAT32','Reuse requires actual FAT32.')
+    run('partprobe',path); run('udevadm','settle','--timeout=30')
+    target(path,expected)
+    set_partition_type(path,1,partition_type)
+    run('partprobe',path); run('udevadm','settle','--timeout=30')
+    now=target(path,expected); children=now.get('children',[])
+    expected_type=BASIC_DATA if partition_type=='basic-data' else ESP
+    require(len(children)==1 and children[0]['name']==part and (children[0].get('parttype') or '').lower()==expected_type,
+            'GPT partition type verification failed.')
+    if not reuse:
+        run('wipefs','--all',part)
+        run('mkfs.fat','-F','32','-n',label.upper(),part)
+    run('udevadm','trigger','--action=change','/sys/class/block/'+Path(part).name)
+    run('udevadm','settle','--timeout=30')
+    target(path,expected)
+    require(run('blkid','-p','-s','TYPE','-o','value',part,capture=True)=='vfat','Fresh filesystem probe did not report vfat.')
+    require(run('blkid','-p','-s','VERSION','-o','value',part,capture=True)=='FAT32','Fresh filesystem probe did not report FAT32.')
+    run('fsck.fat','-n',part)
+    return part
+
+
+def collect_driver_files(directory):
+    if not directory: return {}
+    root=Path(directory).expanduser().resolve(strict=True)
+    require(root.is_dir(), 'Driver path must be a directory.')
+    result={}; seen=set(); inf_count=0
+    for p in sorted(root.rglob('*')):
+        rel=p.relative_to(root).as_posix()
+        require(not p.is_symlink() and (p.is_dir() or p.is_file()), 'Unsupported driver entry: '+rel)
+        if not p.is_file(): continue
+        dest=f'{DRIVER_ROOT}/{rel}'
+        valid_rel(dest)
+        key=dest.casefold(); require(key not in seen,'Case-insensitive driver path collision: '+dest); seen.add(key)
+        if p.suffix.lower()=='.inf': inf_count+=1
+        result[dest]=p
+    require(inf_count>0, 'Driver folder contains no .inf files.')
+    return result
+
+
+def copy_payload(src,dst,files,split,custom,args,driver_files=None):
+    result={}; total=sum(files.values())+sum(p.stat().st_size for p in (driver_files or {}).values()); done=0; start=time.monotonic()
+    for rel,size in files.items():
+        if rel==split or (custom and rel.lower()=='autounattend.xml'): continue
+        p=dst/rel; p.parent.mkdir(parents=True,exist_ok=True)
+        h=hashlib.sha256()
+        with (src/rel).open('rb') as r,p.open('xb') as w:
+            for b in iter(lambda:r.read(4*MIB),b''):
+                w.write(b); h.update(b); done+=len(b)
+                if sys.stdout.isatty(): print(f'\rCopy {100*done/max(total,1):5.1f}% | {done/MIB/max(time.monotonic()-start,0.1):.1f} MiB/s',end='',flush=True)
+        result[rel]={'size':size,'sha256':h.hexdigest()}
+    print('\nCopy complete (WIM split may follow).',flush=True)
+    if split:
+        out=(dst/split).with_suffix('.swm'); out.parent.mkdir(parents=True,exist_ok=True)
+        split_size=getattr(args,'split_size',3800)
+        require(1024<=split_size<=3800,'WIM split size must be between 1024 and 3800 MiB for FAT32 safety.')
+        run('wimlib-imagex','split',src/split,out,str(split_size),'--check')
+        run('wimlib-imagex','verify',out,'--ref='+str(out.parent/'*.swm'))
+        for p in out.parent.glob(out.stem+'*.swm'):
+            require(p.stat().st_size<=LIMIT,'Split WIM part exceeds FAT32 maximum.')
+            result[p.relative_to(dst).as_posix()]={'size':p.stat().st_size,'sha256':sha(p)}
+    for rel,source in (driver_files or {}).items():
+        size=source.stat().st_size; dest=dst/rel; dest.parent.mkdir(parents=True,exist_ok=True)
+        h=hashlib.sha256()
+        with source.open('rb') as r,dest.open('xb') as w:
+            for b in iter(lambda:r.read(4*MIB),b''):
+                w.write(b); h.update(b); done+=len(b)
+                if sys.stdout.isatty(): print(f'\rCopy {100*done/max(total,1):5.1f}% | {done/MIB/max(time.monotonic()-start,0.1):.1f} MiB/s',end='',flush=True)
+        result[rel]={'size':size,'sha256':h.hexdigest()}
+    if custom:
+        apps=selected_apps(args)
+        p=dst/'autounattend.xml'; p.write_bytes(answer_xml(args.bypass,args.offline,args.timezone,apps,selected_checks(args)))
+        result[p.name]={'size':p.stat().st_size,'sha256':sha(p)}
+        if apps:
+            p=dst/DEBLOAT_PATH; p.parent.mkdir(parents=True,exist_ok=True)
+            with p.open('xb') as stream: stream.write(debloat_script(apps))
+            result[DEBLOAT_PATH]={'size':p.stat().st_size,'sha256':sha(p)}
+    return result
+
+def verify_payload(dst, data):
+    files=data['files']; require(isinstance(files,dict) and files,'Manifest has no files.')
+    names={p.lower() for p in files}
+    require({'efi/boot/bootx64.efi','sources/boot.wim','setup.exe'}<=names and names.intersection({'sources/install.wim','sources/install.esd','sources/install.swm'}),'Manifest misses boot/install files.')
+    actual=scan(dst); actual.pop(MANIFEST,None)
+    require({p.casefold() for p in actual}=={p.casefold() for p in files},'USB file inventory differs from manifest.')
+    total=len(files)
+    for i,(rel,info) in enumerate(files.items(),1):
+        valid_rel(rel); p=dst/rel
+        require(isinstance(info,dict) and isinstance(info.get('size'),int) and isinstance(info.get('sha256'),str) and re.fullmatch('[a-f0-9]{64}',info['sha256']), 'Invalid manifest entry: '+rel)
+        require(p.is_file() and p.stat().st_size==info['size'] and sha(p)==info['sha256'],'Verification failed: '+rel)
+        if sys.stdout.isatty(): print(f'\rVerify {i}/{total}',end='',flush=True)
+    if 'autounattend.xml' in names:
+        try: ET.parse(dst/'autounattend.xml')
+        except ET.ParseError as e: raise Error(f'Autounattend XML is invalid: {e}')
+    if any(p.startswith(DRIVER_ROOT.casefold()+'/') for p in names):
+        require(any(p.endswith('.inf') for p in names if p.startswith(DRIVER_ROOT.casefold()+'/')), 'Driver payload has no INF files.')
+    print(f'\nVerified {total} files against SHA-256 manifest.')
+
+@contextlib.contextmanager
+def iso_mount(path,folder):
+    p=Path(path).expanduser().resolve(strict=True)
+    require(p.is_file(),'ISO must be a regular file.')
+    # Explicit UDF first, then ISO9660 if not UDF. Both read-only.
+    options='loop,ro,nosuid,nodev,noexec'
+    try: run('mount','-t','udf','-o',options,p,folder,capture=True)
+    except Error: run('mount','-t','iso9660','-o',options,p,folder)
+    try: yield p
+    finally: run('umount',folder)
+
+def read_manifest(folder):
+    p=folder/MANIFEST
+    require(p.is_file() and p.stat().st_size<64*MIB,'No valid AtlasUSB manifest.')
+    return json.loads(p.read_text())
+
+def main_media(args):
+    root(); deps()
+    with workspace() as temp:
+        src=Path(temp)/'iso'; dst=Path(temp)/'usb'; src.mkdir(); dst.mkdir()
+        with iso_mount(args.iso,src) as iso:
+            files,install,split,answers=analyze(src)
+            if args.verify_wim: verify_wim(src,files,install)
+            if args.command=='inspect':
+                print_plan(files,install,split,answers)
+                check_hash(iso,args.sha256)
+                if args.show_answers:
+                    for rel in answers:
+                        p=src/rel; require(p.stat().st_size<=2*MIB,'Answer file too large to display.')
+                        print(rel,':',repr(p.read_bytes().decode('utf-8',errors='replace')))
+                if args.list_images:
+                    print('Windows edition/index inventory:')
+                    print(run('wimlib-imagex','info',src/install,capture=True))
+                return
+            d=target(args.device, getattr(args,'snapshot',None)); expected=disk_identity(d)
+            print_plan(files,install,split,answers,d,args.partition_type)
+            custom=options_policy(args,answers)
+            apps=selected_apps(args); check_custom_paths(files,apps,src)
+            driver_files=collect_driver_files(getattr(args,'drivers',None))
+            require(1024<=args.split_size<=3800,'WIM split size must be between 1024 and 3800 MiB.')
+            require(re.fullmatch(r'[A-Za-z0-9 _-]{1,11}',args.label) is not None,'FAT volume label must be 1-11 simple ASCII characters.')
+            if driver_files:
+                collisions={p.casefold() for p in files}.intersection(p.casefold() for p in driver_files)
+                require(not collisions,'Driver files collide with ISO paths: '+', '.join(sorted(collisions)))
+                require(not any(p.casefold().startswith(DRIVER_ROOT.casefold()+'/') for p in files), 'ISO already contains $WinPEDriver$; cannot safely merge driver payload.')
+                print(f'Additional driver files: {len(driver_files)} ({sum(p.stat().st_size for p in driver_files.values())/MIB:.1f} MiB)')
+            print('Experimental bypass checks:', ', '.join(selected_checks(args)) or 'none')
+            print('Offline OOBE requested:',args.offline)
+            print('Optional app removal:', ', '.join(apps) or 'none')
+            print('GPT partition type:', 'Microsoft Basic Data (Windows-visible)' if args.partition_type=='basic-data' else 'EFI System Partition (may be hidden by Windows)')
+            print('FAT32 label / WIM split size:', args.label, '/', args.split_size, 'MiB')
+            if 'xbox' in apps: print('WARNING: Xbox app removal may affect Game Pass, Game Bar and sign-in.')
+            if 'onedrive' in apps: print('WARNING: OneDrive uninstall is best effort; user data is not deleted.')
+            require(d['size']>sum(files.values())+sum(p.stat().st_size for p in driver_files.values())+512*MIB,'Insufficient USB capacity (including safety margin).')
+            if args.reuse:
+                require(d.get('pttype')=='gpt' and len(d.get('children',[]))==1,'Reuse requires one GPT partition.')
+                part=d['children'][0]['name']
+                require(run('blkid','-p','-s','VERSION','-o','value',part,capture=True)=='FAT32','Reuse requires FAT32.')
+                with mounted_at(part,dst,'ro,nosuid,nodev,noexec','vfat'):
+                    require(not any(dst.iterdir()),'Reuse requires empty filesystem; no files will be overwritten.')
+            digest=check_hash(iso,args.sha256)
+            if args.command=='plan': print('PLAN ONLY: no disk writes.'); return
+            if selected_checks(args): print('Experimental LabConfig bypass; CPU and newer builds are NOT guaranteed. No Windows files are patched.')
+            if args.offline: print('Experimental BypassNRO and OOBE settings; local account availability is not guaranteed. Disconnect network during OOBE.')
+            print('WARNING:', 'Existing empty USB partition type will be set to Microsoft Basic Data.' if args.reuse and args.partition_type=='basic-data' else ('Existing empty USB partition type will be set to ESP.' if args.reuse else 'ALL data on this USB disk will be erased.'))
+            phrase=('REUSE ' if args.reuse else 'ERASE ')+d['name']
+            require(sys.stdin.isatty(),'Interactive confirmation required.')
+            if hasattr(args, 'snapshot'):
+                require(choose('Confirm erase', ['Cancel', 'ERASE entire drive and create USB'],
+                               [d['name'] + '   %.2f GiB' % (d['size']/2**30),
+                                str(d.get('model')), 'Serial: '+str(d.get('serial')),
+                                iso.name, 'ALL DATA ON THIS DRIVE WILL BE LOST.']) == 1, 'Cancelled.')
+            else:
+                require(input(f'Type exactly {phrase}: ')==phrase,'Cancelled.')
+            with lock_disk(d):
+                part=prepare(d,expected,args.reuse,args.partition_type,args.label)
+                with mounted_at(part,dst,'rw,nosuid,nodev,noexec','vfat'):
+                    require(not any(dst.iterdir()),'Destination is not empty.')
+                    require(shutil.disk_usage(dst).free>sum(files.values())+sum(p.stat().st_size for p in driver_files.values())+64*MIB,'Insufficient filesystem free space.')
+                    manifest={'version':VERSION,'iso_sha256':digest,'options':{'bypass_checks':selected_checks(args),'offline':args.offline,'timezone':args.timezone,'debloat':apps,'partition_type':args.partition_type,'label':args.label,'split_size':args.split_size,'drivers':bool(driver_files)},'files':copy_payload(src,dst,files,split,custom,args,driver_files)}
+                    (dst/MANIFEST).write_text(json.dumps(manifest,indent=2),encoding='utf-8')
+                    os.sync()
+                target(d['name'],expected)
+                with mounted_at(part,dst,'ro,nosuid,nodev,noexec','vfat'):
+                    verify_payload(dst,manifest)
+                run('fsck.fat','-n',part)
+            print(f'SUCCESS: GPT/FAT32 Windows USB created ({args.partition_type}) and file hashes verified. Real firmware boot is not tested.')
+
+def verify_cmd(args):
+    root(); deps(); d=target(args.device, getattr(args,'snapshot',None))
+    require(d.get('pttype')=='gpt' and len(d.get('children',[]))==1,'Expected single GPT partition.')
+    c=d['children'][0]; kind=(c.get('parttype') or '').lower()
+    require(kind in (BASIC_DATA,ESP),'Unexpected GPT partition type: '+kind)
+    require(run('blkid','-p','-s','VERSION','-o','value',c['name'],capture=True)=='FAT32','Expected FAT32 filesystem.')
+    with lock_disk(d), workspace() as temp:
+        target(d['name'],disk_identity(d))
+        with mounted_at(c['name'],Path(temp),'ro,nosuid,nodev,noexec','vfat'):
+            verify_payload(Path(temp),read_manifest(Path(temp)))
+    if kind==ESP:
+        print('WARNING: partition is typed as EFI System Partition. Windows may not expose it as a normal data volume; run: sudo atlasusb repair-type --device '+d['name'])
+    else:
+        print('GPT partition type: Microsoft Basic Data (Windows-visible).')
+    run('fsck.fat','-n',c['name'])
+    print('Manifest verification is not proof of ISO authenticity or firmware bootability.')
+
+
+def repair_type_cmd(args):
+    root(); deps(); d=target(args.device, getattr(args,'snapshot',None)); expected=disk_identity(d)
+    require(d.get('pttype')=='gpt' and len(d.get('children',[]))==1,'Repair requires a single-partition GPT USB created by AtlasUSB.')
+    c=d['children'][0]; part=c['name']; kind=(c.get('parttype') or '').lower()
+    require(run('blkid','-p','-s','TYPE','-o','value',part,capture=True)=='vfat' and
+            run('blkid','-p','-s','VERSION','-o','value',part,capture=True)=='FAT32',
+            'Repair only supports a FAT32 partition; no formatting will be attempted.')
+    require(kind in (ESP,BASIC_DATA),'Refusing unknown partition type: '+kind)
+    desired=ESP if args.to=='esp' else BASIC_DATA
+    current='ESP' if kind==ESP else 'BASIC-DATA'
+    wanted='ESP' if desired==ESP else 'BASIC-DATA'
+    if kind==desired:
+        print(f'Already {wanted}; no change needed.')
+        return
+    phrase=f'RETYPE {part} {current}->{wanted}'
+    require(sys.stdin.isatty(),'Interactive confirmation required.')
+    require(input(f'This changes only the GPT type GUID, not file data. Type exactly {phrase}: ')==phrase,'Cancelled.')
+    with lock_disk(d):
+        target(d['name'],expected)
+        flag='esp' if desired==ESP else 'msftdata'
+        run('parted','-s',d['name'],'set','1',flag,'on')
+        run('partprobe',d['name']); run('udevadm','settle','--timeout=30')
+        now=target(d['name'],expected); children=now.get('children',[])
+        require(len(children)==1 and (children[0].get('parttype') or '').lower()==desired,
+                'Partition type change could not be verified.')
+        require(run('blkid','-p','-s','VERSION','-o','value',part,capture=True)=='FAT32','FAT32 filesystem changed unexpectedly.')
+        run('fsck.fat','-n',part)
+    print(f'SUCCESS: GPT type changed to {wanted}. Filesystem and files were not reformatted or copied.')
+    if desired==BASIC_DATA:
+        print('UEFI firmware compatibility must be tested on the target PC; many removable-media UEFI implementations boot FAT32 Basic Data partitions, but not all do.')
+    else:
+        print('Windows may not assign a normal drive letter to an ESP payload partition; this can prevent Windows Setup from seeing its installation files.')
+
+def diagnose_cmd(args):
+    root(); deps(); d=target(args.device, getattr(args,'snapshot',None))
+    print(f"Disk: {d['name']} | {d['size']/2**30:.2f} GiB | model={d.get('model')} | transport={d.get('tran')} | table={d.get('pttype')}")
+    for c in d.get('children',[]):
+        parttype=(c.get('parttype') or '').lower()
+        typename='Microsoft Basic Data' if parttype==BASIC_DATA else ('EFI System Partition' if parttype==ESP else parttype or 'unknown')
+        print(f"Partition: {c['name']} | {c['size']/2**30:.2f} GiB | type={typename} ({parttype}) | fs={c.get('fstype')} | label={c.get('label')} | mounted={mounted(c)}")
+        if parttype==ESP:
+            print('DIAGNOSIS: ESP type can prevent normal drive-letter exposure in Windows; Basic Data is recommended for the Windows setup payload partition.')
+        if parttype==BASIC_DATA:
+            print('DIAGNOSIS: Windows-visible GPT data partition type is correct.')
+        if c.get('fstype')=='vfat':
+            print('FAT32 version:',run('blkid','-p','-s','VERSION','-o','value',c['name'],capture=True))
+
+def customization_args(q):
+    q.add_argument('--bypass',action='store_true',help='Experimental TPM/Secure Boot/RAM/CPU LabConfig.')
+    q.add_argument('--bypass-check',choices=list(BYPASS_KEYS),action='append',default=[],help='Select one experimental check; repeat as needed.')
+    q.add_argument('--offline',action='store_true',help='Experimental BypassNRO and hide online account/Wi-Fi OOBE screens.')
+    q.add_argument('--timezone',choices=['Iran Standard Time','UTC'])
+    q.add_argument('--debloat',action='append',default=[],metavar='GROUPS',help='Remove optional apps during setup: all, balanced, or comma-separated names from apps command. Repeatable.')
+    q.add_argument('--keep-app',choices=list(APP_GROUPS),action='append',default=[],help='Exclude a group from removal. Repeatable.')
+
+def parser():
+    p=argparse.ArgumentParser(prog='atlasusb',description='Windows x64 USB creator for Linux (GPT / UEFI / FAT32).')
+    p.add_argument('--version',action='version',version=VERSION)
+    sub=p.add_subparsers(dest='command',required=True)
+    sub.add_parser('list',help='List USB disks and mount state (no writes).')
+    sub.add_parser('doctor',help='Check dependencies and host boot mode.')
+    sub.add_parser('apps',help='List optional app groups and exact package identities.')
+    c=sub.add_parser('preview',help='Print generated XML or PowerShell without touching disks.'); customization_args(c); c.add_argument('--format',choices=['xml','powershell'],default='xml')
+    i=sub.add_parser('inspect',help='Inspect ISO, hash, WIM images and answer files (read only).'); i.add_argument('iso'); i.add_argument('--sha256'); i.add_argument('--verify-wim',action='store_true'); i.add_argument('--show-answers',action='store_true'); i.add_argument('--list-images',action='store_true',help='List edition/index metadata from the install image.')
+    for name in ('plan','write'):
+        q=sub.add_parser(name,help='Preflight without disk writes.' if name=='plan' else 'Create and verify Windows USB.')
+        q.add_argument('iso'); q.add_argument('--device',required=True); q.add_argument('--sha256'); q.add_argument('--verify-wim',action='store_true',help='Verify source WIM/ESD archives before writing.'); q.add_argument('--reuse',action='store_true',help='Use an existing EMPTY single GPT FAT32 partition; set its type to the selected Windows-visible type.'); q.add_argument('--partition-type',choices=['basic-data','esp'],default='basic-data',help='GPT type: basic-data is Windows-visible and recommended; esp is firmware-strict but may be hidden by Windows.'); q.add_argument('--label',default='ATLASUSB',help='FAT32 volume label (1-11 simple ASCII characters).'); q.add_argument('--split-size',type=int,default=3800,help='WIM split part size in MiB (1024-3800; default 3800).'); q.add_argument('--drivers',help='Directory containing extracted signed Windows INF driver packages to copy under $WinPEDriver$.')
+        customization_args(q)
+        g=q.add_mutually_exclusive_group(); g.add_argument('--allow-existing-answer',action='store_true'); g.add_argument('--replace-answer',action='store_true')
+    v=sub.add_parser('verify',help='Recheck GPT type, FAT32, filesystem and file SHA-256.'); v.add_argument('--device',required=True)
+    dg=sub.add_parser('diagnose',help='Inspect GPT partition type and FAT32 visibility without modifying the USB.'); dg.add_argument('--device',required=True)
+    rt=sub.add_parser('repair-type',help='Change a single-partition FAT32 GPT USB between ESP and Microsoft Basic Data without formatting.'); rt.add_argument('--device',required=True); rt.add_argument('--to',choices=['basic-data','esp'],default='basic-data',help='Target GPT type (default: basic-data).')
+    x=sub.add_parser('hash',help='Compute ISO SHA-256 and optionally compare trusted hash.'); x.add_argument('iso'); x.add_argument('--sha256')
+    return p
+
+def choose(title, items, details=()):
+    import curses
+
+    def draw(win):
+        pos = 0
+        win.keypad(True)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        while True:
+            rows, cols = win.getmaxyx()
+            require(rows >= len(details)+8 and cols >= 44, 'Enlarge the terminal window.')
+            win.erase()
+
+            def line(y, value, style=0):
+                value = ''.join(c if c.isprintable() else '?' for c in value)
+                try:
+                    win.addnstr(y, 2, value, cols-4, style)
+                except curses.error:
+                    pass
+
+            line(1, 'AtlasUSB  ' + VERSION + '   /   ' + title, curses.A_BOLD)
+            for i, detail in enumerate(details):
+                line(i+3, detail)
+            count = rows-len(details)-7
+            start = max(0, min(pos-count//2, len(items)-count))
+            for i in range(start, min(start+count, len(items))):
+                line(4+len(details)+i-start, (' > ' if pos==i else '   ') + items[i],
+                     curses.A_REVERSE if pos==i else 0)
+            line(rows-2, f'Up/Down  Enter  Esc: back   {pos+1}/{len(items)}')
+            key = win.getch()
+            if key in (27, ord('q'), curses.KEY_LEFT):
+                return None
+            if key in (10, 13, curses.KEY_ENTER):
+                return pos
+            if key in (curses.KEY_UP, ord('k')):
+                pos = (pos-1) % len(items)
+            if key in (curses.KEY_DOWN, ord('j')):
+                pos = (pos+1) % len(items)
+            if key in (curses.KEY_NPAGE, curses.KEY_PPAGE):
+                pos = max(0, min(len(items)-1, pos + (count if key==curses.KEY_NPAGE else -count)))
+
+    return curses.wrapper(draw)
+
+
+def pick_iso():
+    import pwd
+    home = Path(pwd.getpwuid(int(os.getenv('SUDO_UID', os.getuid()))).pw_dir)
+    folder = home/'Downloads'
+    if not folder.is_dir():
+        folder = Path.cwd()
+    while True:
+        entries = [p for p in folder.iterdir() if not p.name.startswith('.') and
+                   (p.is_dir() or p.suffix.lower()=='.iso' and p.is_file())]
+        entries.sort(key=lambda p: (p.is_dir(), p.name.casefold()))
+        labels = [p.name + ('/' if p.is_dir() else '') for p in entries]
+        idx = choose('Windows ISO', labels + ['../', 'Home', 'Current directory', 'Enter path'],
+                     [str(folder)])
+        if idx is None:
+            return
+        if idx == len(entries)+3:
+            raw = input('ISO path (blank to cancel): ').strip().strip('"')
+            if not raw:
+                return
+            path = Path(raw).expanduser()
+        else:
+            path = (entries+[folder.parent, home, Path.cwd()])[idx]
+        if path.is_dir():
+            folder = path.resolve()
+        else:
+            require(path.is_file() and path.suffix.lower()=='.iso', 'Select an ISO file.')
+            return str(path.resolve())
+
+
+def pick_usb():
+    while True:
+        devices = [d for d in disks() if d['type']=='disk' and d.get('tran')=='usb']
+        snapshots = [disk_identity(d) for d in devices]
+        labels = [f"{d['name']}  {d['size']/2**30:.1f} GiB  {d.get('model')}  {d.get('serial') or ''}"
+                  for d in devices]
+        idx = choose('USB drive', labels+['Refresh', 'Back'],
+                     ['Unmount USB volumes first. Check model and size.' if devices else 'No USB disk found. Plug one in.'])
+        if idx is None or idx==len(devices)+1:
+            return None
+        if idx<len(devices):
+            name = devices[idx]['name']
+            target(name, snapshots[idx])
+            return name, snapshots[idx]
+
+
+def wizard():
+    require(sys.stdin.isatty() and sys.stdout.isatty(), 'Run in a terminal or use --help.')
+    while True:
+        choice = choose('Windows x64 / UEFI', [
+            'Preview USB plan   (read only)', 'Create Windows USB', 'Verify USB files',
+            'Inspect USB layout', 'Repair partition type', 'Check ISO SHA-256',
+            'Check Linux tools', 'Exit'])
+        if choice in (None, 7):
+            return 0
+        try:
+            if choice==6:
+                deps()
+                print('Linux dependencies are available.')
+            elif choice==5:
+                iso = pick_iso()
+                if not iso:
+                    continue
+                check_hash(Path(iso), input('Trusted SHA-256 (optional): ').strip())
+            else:
+                root()
+                deps()
+                selected = pick_usb()
+                if not selected:
+                    continue
+                name, snapshot = selected
+                if choice<2:
+                    iso = pick_iso()
+                    if not iso:
+                        continue
+                    mode = choose('Source checks', ['Standard', 'Also verify WIM archives', 'Compare trusted ISO hash'],
+                                  [name, iso])
+                    if mode is None:
+                        continue
+                    flags = ['--verify-wim'] if mode==1 else []
+                    if mode==2:
+                        digest = input('Trusted SHA-256: ').strip()
+                        require(bool(digest), 'Hash required.')
+                        flags = ['--sha256', digest]
+                    args = parser().parse_args(['plan' if choice==0 else 'write', iso, '--device', name]+flags)
+                    args.snapshot = snapshot
+                    main_media(args)
+                else:
+                    cmd, action = [('verify',verify_cmd), ('diagnose',diagnose_cmd),
+                                   ('repair-type',repair_type_cmd)][choice-2]
+                    args = parser().parse_args([cmd,'--device',name])
+                    args.snapshot = snapshot
+                    action(args)
+        except (Error, OSError, ValueError, KeyError, TypeError) as exc:
+            print('Stopped:', exc)
+        input('Enter to return to menu...')
+
+
+def main():
+    try:
+        if len(sys.argv)==1:
+            return wizard()
+        args=parser().parse_args()
+        if args.command=='apps':
+            print('all = all 17 groups; balanced = all except xbox, onedrive, teams, outlook')
+            for group, names in APP_GROUPS.items(): print(f'{group:15} '+', '.join(names))
+        elif args.command=='preview':
+            apps=selected_apps(args)
+            if args.format=='powershell':
+                require(bool(apps),'Select --debloat before previewing PowerShell.')
+                print(debloat_script(apps).decode('utf-8'))
+            else: print(answer_xml(args.bypass,args.offline,args.timezone,apps,selected_checks(args)).decode('utf-8'))
+        elif args.command=='doctor':
+            for t in TOOLS: print(f'{t:18} {shutil.which(t,path="/usr/sbin:/usr/bin:/sbin:/bin") or "MISSING"}')
+            print('Host boot mode:', 'UEFI' if Path('/sys/firmware/efi').exists() else 'Legacy or unavailable'); deps()
+        elif args.command=='list':
+            run('udevadm','settle','--timeout=30')
+            for d in disks():
+                if d.get('tran')=='usb' and d['type']=='disk':
+                    print(f"{d['name']} {d['size']/2**30:.2f} GiB {d.get('model')} {d.get('pttype')} | mounted: {any(mounted(c) for c in walk(d))}")
+                    for c in d.get('children',[]):
+                        t=(c.get('parttype') or '').lower()
+                        kind='Basic Data' if t==BASIC_DATA else ('ESP' if t==ESP else t or 'unknown')
+                        print(f"  {c['name']} {c['size']/2**30:.2f} GiB {c.get('fstype') or 'no-fs'} {kind} | label={c.get('label')}")
+                    for alias in by_id_aliases(d['name']): print('  stable-id:',alias)
+        elif args.command=='hash': check_hash(Path(args.iso),args.sha256)
+        elif args.command=='verify': verify_cmd(args)
+        elif args.command=='diagnose': diagnose_cmd(args)
+        elif args.command=='repair-type': repair_type_cmd(args)
+        else: main_media(args)
+        return 0
+    except (Error,OSError,ValueError,KeyError,TypeError,KeyboardInterrupt,EOFError) as e:
+        print(f'ERROR: {e or "Interrupted"}. Do not assume USB is bootable.',file=sys.stderr); return 1
+
+if __name__=='__main__': sys.exit(main())

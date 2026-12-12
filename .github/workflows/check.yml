@@ -1,0 +1,17 @@
+name: AtlasUSB checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s tests -v
+      - run: sh package.sh && dpkg-deb --info atlasusb_0.0.1_all.deb
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: .\AtlasUSB.ps1 -SelfTest
